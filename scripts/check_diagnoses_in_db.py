@@ -15,16 +15,16 @@ Usage:
 """
 
 import asyncio
-import json
 from collections import Counter
 from pathlib import Path
 
-from sqlalchemy import select, func
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.config import build_database_url, get_settings
 from app.db.models.document import Document
+
 
 async def check_diagnoses():
     """Analyze what diagnoses are in the database"""
@@ -50,14 +50,14 @@ async def check_diagnoses():
             .group_by(Document.status)
         )
         status_counts = result.all()
-        print(f"\n📊 Documents by status:")
+        print("\n📊 Documents by status:")
         for status, count in status_counts:
             print(f"   • {status}: {count}")
         
         # Query 3: Documents with parsed_result
         parsed_count = await db.scalar(
             select(func.count(Document.id))
-            .where(Document.parsed_result != None)
+            .where(Document.parsed_result.is_not(None))
         )
         print(f"\n✅ Documents with parsed_result: {parsed_count}")
         print(f"   ({100*parsed_count/total_count:.1f}% of all documents)")
@@ -66,7 +66,7 @@ async def check_diagnoses():
         result = await db.execute(
             select(Document.parsed_result)
             .where(Document.status == "completed")
-            .where(Document.parsed_result != None)
+            .where(Document.parsed_result.is_not(None))
         )
         
         diagnoses = []
@@ -98,19 +98,19 @@ async def check_diagnoses():
             
             # Query 6: Top diagnoses
             diagnosis_counts = Counter(diagnoses)
-            print(f"\n📈 Top 10 most common diagnoses:")
+            print("\n📈 Top 10 most common diagnoses:")
             for diagnosis, count in diagnosis_counts.most_common(10):
                 print(f"   • {diagnosis}: {count} occurrences")
             
             # Query 7: Distribution
-            print(f"\n📊 Diagnosis frequency distribution:")
+            print("\n📊 Diagnosis frequency distribution:")
             freq_dist = Counter(diagnosis_counts.values())
             for freq in sorted(freq_dist.keys()):
                 count = freq_dist[freq]
                 print(f"   • Diagnoses with {freq} occurrence(s): {count}")
             
             # Query 8: Data quality check
-            print(f"\n🔍 Data quality check:")
+            print("\n🔍 Data quality check:")
             
             # Empty diagnoses
             empty_count = sum(1 for d in diagnoses if not d.strip())
@@ -128,22 +128,22 @@ async def check_diagnoses():
             print(f"   • Case-only variations: {duplicates_from_case}")
             
             # Ready for training?
-            print(f"\n🚀 Ready for v2.0 training?")
+            print("\n🚀 Ready for v2.0 training?")
             if len(unique_diagnoses) >= 50 and len(diagnoses) >= 100:
-                print(f"   ✅ YES! Sufficient data:")
+                print("   ✅ YES! Sufficient data:")
                 print(f"      - {len(unique_diagnoses)} unique diagnoses")
                 print(f"      - {len(diagnoses)} total diagnosis entries")
-                print(f"      - Good for training v2.0")
+                print("      - Good for training v2.0")
             elif len(unique_diagnoses) >= 20 and len(diagnoses) >= 50:
-                print(f"   ⚠️  MARGINAL - Limited but could work:")
+                print("   ⚠️  MARGINAL - Limited but could work:")
                 print(f"      - {len(unique_diagnoses)} unique diagnoses")
                 print(f"      - {len(diagnoses)} total entries")
-                print(f"      - Consider collecting more data first")
+                print("      - Consider collecting more data first")
             else:
-                print(f"   ❌ NO - Insufficient data:")
+                print("   ❌ NO - Insufficient data:")
                 print(f"      - {len(unique_diagnoses)} unique diagnoses")
                 print(f"      - {len(diagnoses)} total entries")
-                print(f"      - Need at least 50 unique and 100+ entries")
+                print("      - Need at least 50 unique and 100+ entries")
             
             # Save diagnoses to file for reference
             output_file = Path("eval/private/diagnoses_from_db.txt")
