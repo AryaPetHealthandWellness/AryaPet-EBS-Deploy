@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.caregivers import can_contribute
 from app.auth.dependencies import CurrentDbUser
 from app.config import Settings, get_settings
 from app.db.models.document import Document
@@ -31,9 +32,10 @@ async def presign_upload(
     settings: Settings = Depends(get_settings),
 ) -> PresignedUploadResponse:
     if payload.pet_id is not None:
-        # Prevent attaching a document to a pet the caller doesn't own.
+        # Only the owner, or a caregiver allowed to add to the pet's records, can
+        # attach a document to a pet.
         pet = await db.get(Pet, payload.pet_id)
-        if pet is None or pet.owner_id != current_user.id:
+        if pet is None or not await can_contribute(db, pet, current_user):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pet not found")
 
     key = f"{current_user.id}/{uuid.uuid4()}-{payload.filename}"
