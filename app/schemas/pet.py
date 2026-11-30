@@ -1,9 +1,14 @@
+import uuid
+
 from pydantic import BaseModel, ConfigDict
 
 
 class PetRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    # The id documents are attached by (presign-upload's pet_id); patient_id is
+    # the readable one for people.
+    id: uuid.UUID
     patient_id: str
     name: str
     species: str
