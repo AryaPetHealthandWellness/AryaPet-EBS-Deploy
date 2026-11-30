@@ -227,5 +227,20 @@
   "expect": {
    "document_title": "Liver & Kidney Function Tests"
   }
+ },
+ {
+  "name": "shelter treatment sheet",
+  "source": {
+   "text": "Paws Rescue Shelter Trust\nKondapur\nHyderabad\n(900) 000-0000\ncare@pawsrescue.example\nTreatment Sheet History\nBruno\nID PRS-A-12\nSpecies Dog\nBreed Indie\nSex Male\nDOB 03/02/2021\nDate Completed Treatment Doses\n09/21/2025 Syringe feed\n10:15 AM 2 mL PO (by mouth) three times a day (TID)\nCompleted\n09/21/2025 Amoxicillin\n10:12 AM 250 mg tablets\nCompleted 125 mg PO (by mouth) twice a day (BID)\n09/21/2025 Meloxicam\n10:10 AM 5 mg/mL injectable\nCompleted 0.5 mg SQ (subcutaneous) once a day in the morning (SID (AM))\nhttps://shelter.example/animals/12 21/09/25, 9:00 AM\nPage 1 of 1"
+  },
+  "expect": {
+   "document_type": "prescription",
+   "document_title": "Treatment Sheet History",
+   "clinic_provider": "Paws Rescue Shelter Trust",
+   "visit_date": "2025-09-21",
+   "clinical_directives": [
+    "Syringe feed: 2 mL PO (by mouth) three times a day (TID)"
+   ]
+  }
  }
 ]

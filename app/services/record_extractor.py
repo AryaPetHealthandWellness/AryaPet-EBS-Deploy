@@ -115,12 +115,20 @@ _HEADER_FIELD_RE = re.compile(
 )
 
 
+_TREATMENT_HEADING_RE = re.compile(
+    r"^(?:treatment|medication)s?\s+(?:sheet|chart|record|history|summary|administration)\b", re.IGNORECASE
+)
+
+
 def _section_label(line: str) -> tuple[str, str, str] | None:
     """(section, printed label, text after the label) when the line opens a labelled
     section.
 
     The label must be followed by a separator or by a capitalised word, so prose like
     "Treatment of the wound was..." isn't mistaken for a "Treatment" heading."""
+    # "Treatment Sheet History" names the document; it doesn't open a notes block.
+    if _TREATMENT_HEADING_RE.match(line):
+        return None
     for key, regex in _LABEL_RES.items():
         m = regex.match(line)
         if m is None:
@@ -229,7 +237,11 @@ def _parse_date(text: str) -> str | None:
             year = int(groups["y"])
             if year < 100:
                 year += 2000
-            return date(year, month, int(groups["d"])).isoformat()
+            day = int(groups["d"])
+            if not groups.get("mon") and month > 12 and day <= 12:
+                # "08/18/2022" can only be month first (US systems such as ShelterLuv).
+                day, month = month, day
+            return date(year, month, day).isoformat()
         except (ValueError, KeyError):
             continue
     return None
@@ -250,7 +262,8 @@ def _find_date(text: str) -> str | None:
 
 _PROVIDER_RE = re.compile(
     r"\b(clinic|hospital|diagnostics?|laborator(?:y|ies)|labs?|pet care|animal care|"
-    r"vet(?:erinary)? (?:centre|center|care))\b",
+    r"vet(?:erinary)? (?:centre|center|care)|foundation|shelter|rescue|spca|humane society|"
+    r"animal welfare|sanctuary)\b",
     re.IGNORECASE,
 )
 _TITLE_RE = re.compile(
@@ -259,7 +272,8 @@ _TITLE_RE = re.compile(
     r"operative report|surgery report|surgical report|anaest?hesia record|"
     r"radiology report|x-?ray report|ultrasound report|lab(?:oratory)? report|test report|invoice|"
     r"clinic(?:al)? report|visit report|histopatholog\w*|cytolog(?:y|ical) (?:report|examination)|"
-    r"biopsy report|fnac report)\b",
+    r"biopsy report|fnac report|treatment (?:sheet|chart|record|summary)(?: history)?|"
+    r"treatment history|medication (?:administration )?(?:record|chart|sheet))\b",
     re.IGNORECASE,
 )
 _PROVIDER_LABEL_RE = re.compile(
@@ -459,7 +473,14 @@ _TYPE_SIGNALS: dict[str, tuple[str, ...]] = {
         r"\bpathologist\b",
     ),
     "vet_visit": (r"clinical notes", r"consultation", r"case sheet", r"clinic(?:al)? report|visit report"),
-    "prescription": (r"^\s*rx\b", r"\bprescription\b"),
+    "prescription": (
+        r"^\s*rx\b",
+        r"\bprescription\b",
+        # Shelter / hospital treatment sheets: the medicines given, dose by dose.
+        r"treatment (?:sheet|chart|record|history)",
+        r"(?:completed|administered) (?:treatment )?doses",
+        r"medication administration",
+    ),
     "vaccination": (
         r"vaccination (?:certificate|record|card)",
         r"vaccines? (?:given|administered)",
@@ -736,6 +757,94 @@ def _medication(line: str) -> dict[str, Any] | None:
     }
 
 
+# ── Treatment sheets ───────────────────────────────────────────────────────
+# One row per dose given, as shelter and hospital systems print them:
+#   08/18/2022 Meloxidolor
+#   11:03 AM 5 mg/mL Meloxicam injectable
+#   Completed 0.84 mg SQ (subcutaneous) once a day in the morning (SID (AM))
+
+_TREATMENT_SHEET_RE = re.compile(
+    r"treatment (?:sheet|chart|record|history)|(?:completed|administered) (?:treatment )?doses|"
+    r"medication administration",
+    re.IGNORECASE,
+)
+_TREATMENT_ROW_RE = re.compile(r"^(?P<date>\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\s+(?P<name>[A-Za-z].*)$")
+_ROW_TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*(?:[AP]\.?M\.?)?\s*", re.IGNORECASE)
+_ROW_STATUS_RE = re.compile(
+    r"^(?:completed|done|given|administered|not given|skipped|missed|refused|pending)\b\s*", re.IGNORECASE
+)
+_ROW_END_RE = re.compile(r"https?://|www\.|page \d+ of \d+", re.IGNORECASE)
+# Care given rather than a medicine ("Syringe feed", "Check bandage").
+_CARE_TASK_RE = re.compile(
+    r"\b(feed\w*|bandag\w*|dressing|walk\w*|clean\w*|check\w*|monitor\w*|bath\w*|groom\w*|"
+    r"physio\w*|massage|weigh\w*|turn\w*|cold compress|warm compress|cone|e-?collar|fluids? check)\b",
+    re.IGNORECASE,
+)
+
+
+_ROUTE_RE = re.compile(r"\b(PO|SQ|SC|SubQ|IV|IM|topical(?:ly)?|by mouth|oral(?:ly)?)\b")
+
+
+def _treatment_rows(lines: list[str]) -> list[dict[str, Any]]:
+    """Each dose row of a treatment sheet: its date, the treatment's name, and the text
+    printed under it (product, dose, route, frequency), without times and statuses."""
+    if not any(_TREATMENT_SHEET_RE.search(line) for line in lines):
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in lines:
+        m = _TREATMENT_ROW_RE.match(line)
+        if m:
+            rows.append({"date": _parse_date(m.group("date")), "name": m.group("name").strip(), "detail": []})
+            continue
+        if not rows or _ROW_END_RE.search(line) or _is_boilerplate(line):
+            continue
+        rest = _ROW_STATUS_RE.sub("", _ROW_TIME_RE.sub("", line)).strip()
+        if rest:
+            rows[-1]["detail"].append(rest)
+    return rows
+
+
+def _treatment_items(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """(medications, care directives) from treatment rows, each listed once."""
+    medications: list[dict[str, Any]] = []
+    directives: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        detail = row["detail"]
+        # The dose line says how it's given ("0.84 mg SQ ... once a day"); a product
+        # line can also hold a strength ("5 mg/mL Meloxicam injectable").
+        dose_line = (
+            next((d for d in detail if _FREQUENCY_RE.search(d)), None)
+            or next((d for d in detail if _DOSE_RE.search(d) and _ROUTE_RE.search(d)), None)
+            or next((d for d in reversed(detail) if _DOSE_RE.search(d)), None)
+        )
+        product = " ".join(d for d in detail if d is not dose_line).strip()
+        key = row["name"].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if _CARE_TASK_RE.search(row["name"]):
+            directives.append(f"{row['name']}: {dose_line}" if dose_line else row["name"])
+            continue
+        dose = _DOSE_RE.search(dose_line or "")
+        frequency = _FREQUENCY_RE.search(dose_line or "")
+        dosage = None
+        if dose_line and dose:
+            end = frequency.start() if frequency and frequency.start() > dose.start() else len(dose_line)
+            dosage = re.sub(r"\s*\((?:by mouth|subcutaneous|intravenous|intramuscular|topical)\)", "",
+                            dose_line[dose.start() : end], flags=re.IGNORECASE).strip(" ,;")
+            dosage = re.sub(r"\s+(?:once|twice|three times|every)\b.*$", "", dosage, flags=re.IGNORECASE)
+        frequency_text = frequency.group(1) if frequency else None
+        medications.append({
+            "drug_name": f"{row['name']} ({product})" if product else row["name"],
+            "dosage": dosage,
+            "frequency": _FREQUENCY_CODES.get(frequency_text.lower(), frequency_text.upper())
+            if frequency_text else None,
+            "frequency_text": dose_line,
+        })
+    return medications, directives
+
+
 # ── Vaccinations ──────────────────────────────────────────────────────────
 
 _VACCINE_NAME_RE = re.compile(
@@ -851,6 +960,12 @@ def build_record_card(
 
     medications = [m for m in (_medication(line) for line in sections.get("medications", [])) if m]
 
+    rows = _treatment_rows(lines)
+    if rows:
+        row_medications, care = _treatment_items(rows)
+        medications += row_medications
+        directives += care
+
     directives += sections.get("follow_up", [])
 
     clinical_notes = complaint_leftover + [
@@ -870,7 +985,8 @@ def build_record_card(
 
     return {
         "document_type": document_type,
-        "visit_date": _find_date(text),
+        # A treatment sheet's rows are dated; its newest row is the record's date.
+        "visit_date": _find_date(text) or next((r["date"] for r in rows if r["date"]), None),
         "document_title": _find_title(lines, table_sections, document_type, diagnosis or None, medications),
         "clinic_provider": _find_provider(lines),
         "tags": _tags(body_text, parameters, document_type),

@@ -1,4 +1,4 @@
-from app.services.record_extractor import UI_TAGS, build_record_card
+from app.services.record_extractor import UI_TAGS, _parse_date, build_record_card, build_record_from_text
 
 # Layout of a real Practo-generated clinic note (text layer as pdfplumber reads it), with
 # the owner's name and phone numbers replaced.
@@ -370,3 +370,78 @@ def test_filled_in_next_visit_line_is_kept_and_a_blank_one_is_not():
     assert filled["clinical_directives"] == ["Next Visit on: 21.10.2025"]
     blank = build_record_card("Diagnosis: Otitis externa\nNext Visit on: _________________\n")
     assert blank["clinical_directives"] == []
+
+
+# ── Treatment sheets (shelter / hospital dose-by-dose records) ─────────────
+
+_TREATMENT_SHEET = "\n".join([
+    "Stray Animal Foundation of India",
+    "Bowrampet",
+    "Treatment Sheet History",
+    "Mithra",
+    "Species Dog",
+    "DOB 04/05/2022",
+    "Date Completed Treatment Doses",
+    "08/18/2022 Syringe feed",
+    "11:05 AM 1 mL PO (by mouth) twice a day (BID)",
+    "Completed",
+    "08/18/2022 Check bandage",
+    "11:05 AM Topically every other day (EOD)",
+    "Completed",
+    "08/18/2022 Meloxidolor",
+    "11:03 AM 5 mg/mL Meloxicam injectable",
+    "Completed 0.84 mg SQ (subcutaneous) once a day in the morning (SID (AM))",
+    "https://new.shelterluv.com/animals/documents/treatment-sheet-history 28/11/26, 1:57 AM",
+    "Page 1 of 2",
+    "08/18/2022 Iron dextran",
+    "11:03 AM injectable",
+    "Completed 0.2 mL IV (intravenous) every other day (EOD)",
+    "08/18/2022 Ranitidine",
+    "11:01 AM oral suspension",
+    "Completed 8.4 mg SQ (subcutaneous) once a day in the morning (SID (AM))",
+])
+
+
+def test_treatment_sheet_is_read_as_a_dated_prescription_from_its_provider():
+    card = build_record_from_text(_TREATMENT_SHEET)
+    assert card["document_type"] == "prescription"
+    assert card["document_title"] == "Treatment Sheet History"
+    assert card["clinic_provider"] == "Stray Animal Foundation of India"
+    # Month-first: "08/18/2022" can't be day-first. The DOB isn't the record's date.
+    assert card["visit_date"] == "2022-08-18"
+    # The heading isn't mistaken for a "Treatment:" notes block.
+    assert card["clinical_notes"] is None
+
+
+def test_treatment_sheet_rows_become_medicines_across_pages():
+    meds = {m["drug_name"]: m for m in build_record_from_text(_TREATMENT_SHEET)["medications"]}
+    assert set(meds) == {
+        "Meloxidolor (5 mg/mL Meloxicam injectable)",
+        "Iron dextran (injectable)",
+        "Ranitidine (oral suspension)",
+    }
+    # The strength on the product line isn't taken for the dose.
+    assert meds["Meloxidolor (5 mg/mL Meloxicam injectable)"]["dosage"] == "0.84 mg SQ"
+    assert meds["Meloxidolor (5 mg/mL Meloxicam injectable)"]["frequency"] == "SID"
+    assert meds["Iron dextran (injectable)"]["frequency"] == "EOD"
+    # "oral suspension" names the product; the dose line is still found.
+    assert meds["Ranitidine (oral suspension)"]["dosage"] == "8.4 mg SQ"
+
+
+def test_treatment_sheet_care_tasks_are_directives_not_medicines():
+    card = build_record_from_text(_TREATMENT_SHEET)
+    assert card["clinical_directives"] == [
+        "Syringe feed: 1 mL PO (by mouth) twice a day (BID)",
+        "Check bandage: Topically every other day (EOD)",
+    ]
+    assert not any("feed" in m["drug_name"].lower() for m in card["medications"])
+
+
+def test_day_first_dates_still_read_day_first():
+    assert _parse_date("05/04/2022") == "2022-04-05"
+    assert _parse_date("08/18/2022") == "2022-08-18"
+
+
+def test_dated_rows_outside_a_treatment_sheet_are_not_medicines():
+    card = build_record_from_text("Clinical Notes\n12/03/2026 Patient reviewed\nDiagnosis: Otitis")
+    assert card["medications"] == []
