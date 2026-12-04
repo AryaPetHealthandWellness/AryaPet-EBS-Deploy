@@ -227,3 +227,81 @@ def test_the_real_logged_event_parses():
         "f9463f12-d85c-4601-a69f-4424f104f30a/"
         "ea610c10-7d69-4a18-94e3-de1a16b3a842-Daisy_LFT_KFT.pdf"
     ]
+
+
+# ── deleting the upload once read ───────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def deleted(monkeypatch):
+    """Records deletes instead of calling S3, for every test in this file."""
+    keys: list[str] = []
+    def record(bucket, key, region):
+        keys.append(key)
+        return 1
+
+    monkeypatch.setattr(processing_consumer, "delete_upload", record)
+    return keys
+
+
+@pytest.mark.asyncio
+async def test_the_file_is_deleted_once_a_pdf_is_read(monkeypatch, deleted):
+    async def fake_fetch(*_):
+        return b"%PDF"
+
+    monkeypatch.setattr(processing_consumer, "_fetch_pdf_bytes", fake_fetch)
+    monkeypatch.setattr(processing_consumer, "build_record_from_pdf", lambda *_: _PDF_CARD)
+
+    assert await _process_document(_document("uploads/u/report.pdf"), _Session(), _SETTINGS) is True
+    assert deleted == ["uploads/u/report.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_a_photo_is_deleted_even_while_waiting_for_its_text(deleted):
+    # The image itself is never opened - only the phone's OCR text is used.
+    assert await _process_document(_document("uploads/u/photo.jpg"), _Session(), _SETTINGS) is False
+    assert deleted == ["uploads/u/photo.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_the_file_is_deleted_when_extraction_fails(monkeypatch, deleted):
+    async def failing_card(*_):
+        raise RuntimeError("cannot parse")
+
+    monkeypatch.setattr(processing_consumer, "_build_card", failing_card)
+    document = _document("uploads/u/broken.pdf")
+    with pytest.raises(RuntimeError):
+        await _process_document(document, _Session(), _SETTINGS)
+    assert document.status == DocumentStatus.FAILED
+    assert deleted == ["uploads/u/broken.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_error_does_not_fail_the_document(monkeypatch):
+    def s3_down(*_):
+        raise RuntimeError("AccessDenied")
+
+    monkeypatch.setattr(processing_consumer, "delete_upload", s3_down)
+    monkeypatch.setattr(processing_consumer, "build_record_from_text", lambda text: {"document_type": "x"})
+    document = _document("uploads/u/photo.jpg", raw_text="text")
+    assert await _process_document(document, _Session(), _SETTINGS) is True
+    assert document.status == DocumentStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_upload_is_deleted_but_other_objects_are_left(monkeypatch, deleted):
+    class _NoRows:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def execute(self, *_):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+    monkeypatch.setattr(processing_consumer, "get_settings", lambda: _SETTINGS)
+    for key in ("uploads/u/orphan.pdf", "reference/venom/VeNom.xlsx"):
+        message = {"Body": json.dumps(_s3_event(key))}
+        assert await processing_consumer.handle_message(message, lambda: _NoRows()) is True
+    assert deleted == ["uploads/u/orphan.pdf"]

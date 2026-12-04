@@ -28,7 +28,9 @@ class Document(Base):
         UUID(as_uuid=True), ForeignKey("pets.id", ondelete="SET NULL"), nullable=True
     )
 
-    # S3 object key, e.g. "<user_id>/<uuid>-<filename>" (see documents.presign_upload).
+    # S3 object key, e.g. "uploads/<user_id>/<uuid>-<filename>" (see
+    # documents.presign_upload). The file itself is deleted once extracted
+    # (app/services/upload_storage.py); the key stays as the upload's identity.
     s3_key: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
 
     status: Mapped[DocumentStatus] = mapped_column(

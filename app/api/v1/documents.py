@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import uuid
 
 import boto3
@@ -20,6 +22,9 @@ from app.schemas.document import (
     PresignedUploadRequest,
     PresignedUploadResponse,
 )
+from app.services.upload_storage import delete_upload, upload_key
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -38,7 +43,7 @@ async def presign_upload(
         if pet is None or not await can_contribute(db, pet, current_user):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pet not found")
 
-    key = f"{current_user.id}/{uuid.uuid4()}-{payload.filename}"
+    key = upload_key(current_user.id, uuid.uuid4(), payload.filename)
 
     # generate_presigned_url is a local signing computation, not a network call, so
     # it's safe to call directly from an async def without a threadpool hop.
@@ -143,9 +148,16 @@ async def delete_document(
     document_id: uuid.UUID,
     current_user: CurrentDbUser,
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> None:
-    # Removes the DB row only — the underlying S3 object is left in place (cleanup is a
-    # follow-up, e.g. an S3 lifecycle rule or a periodic reconciliation job).
     document = await _get_owned_document(document_id, current_user, db)
+    key = document.s3_key
     await db.delete(document)
     await db.commit()
+    # Usually already gone (the worker deletes it once read); this covers a document
+    # deleted before the worker got to it. Best-effort: the row is what the user asked
+    # to remove, so a delete error is logged rather than failing the request.
+    try:
+        await asyncio.to_thread(delete_upload, settings.documents_bucket, key, settings.aws_region)
+    except Exception:
+        logger.exception("Could not delete the upload for deleted document %s", document_id)

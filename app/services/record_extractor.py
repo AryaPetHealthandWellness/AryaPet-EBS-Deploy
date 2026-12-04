@@ -80,7 +80,7 @@ def _is_boilerplate(line: str) -> bool:
 
 _SECTION_LABELS: dict[str, str] = {
     "complaint": r"(?:chief |presenting )?complaints?|reason for visit|presenting signs|c/o|"
-    r"(?:clinical |case )?history",
+    r"(?:clinical |case )?history|h\s*/\s*o",
     # Pathology (histopathology / cytology) labels. Their printed name is kept with the
     # text - "Stifle joint." means nothing in the notes without "Location of sample".
     "pathology": r"location of (?:the )?(?:sample|specimen|lesion)|(?:sample|specimen|biopsy) "
@@ -91,7 +91,7 @@ _SECTION_LABELS: dict[str, str] = {
     "diagnosis": r"(?:provisional |tentative |final |differential |histopatholog\w* |"
     r"cytolog\w* |morphologic(?:al)? )?diagnosis|assessment|impression|"
     r"pathologist'?s? (?:interpretation|opinion|comments?)|conclusion",
-    "notes": r"notes|plan|treatment(?: plan)?|advice|recommendations?|instructions",
+    "notes": r"notes|plan|treatment(?: plan)?|advice|adv|recommendations?|instructions",
     "medications": r"rx|prescription|medications?|medicines|drugs prescribed",
     "results_notes": r"remarks?|comments?|interpretation",
     "procedures": r"procedures?(?: performed| done)?|surgery (?:performed|done)|surgical procedure|"
@@ -134,6 +134,10 @@ def _section_label(line: str) -> tuple[str, str, str] | None:
         if m is None:
             continue
         rest = m.group("rest").strip()
+        if key == "medications" and rest and not m.group("sep"):
+            # "Medication A - 5 mg" is a prescription row, not a heading whose
+            # content happens to begin with a capital letter.
+            continue
         if m.group("sep") or not rest or rest[0].isupper():
             label = line[: m.start("sep") if m.group("sep") else m.start("rest")].strip()
             return key, label, rest
@@ -160,7 +164,12 @@ def _labelled_sections(lines: list[str]) -> dict[str, list[str]]:
             filled_in = re.sub(r"^\s*(?:on|date|in)?\s*[:\-]?", "", line[follow_up.end() :])
             if re.search(r"[A-Za-z0-9]", filled_in):
                 sections.setdefault("follow_up", []).append(line)
-            current = None
+                current = None
+            elif re.search(r"_{3,}", line):
+                current = None
+            else:
+                sections.setdefault("follow_up", []).append(line)
+                current = "follow_up"
             continue
         if _BLOCK_END_RE.match(line) or _is_boilerplate(line) or _HEADER_FIELD_RE.match(line):
             current = None
@@ -169,7 +178,9 @@ def _labelled_sections(lines: list[str]) -> dict[str, list[str]]:
             # A report heading ("VETERINARY CLINIC REPORT") is never section content.
             current = None
             continue
-        if current == "pathology":
+        if current == "follow_up":
+            sections[current][-1] = f"{sections[current][-1]} {line}"
+        elif current == "pathology":
             # Pathology prose is wrapped across lines; keep it as one paragraph.
             sections[current][-1] = f"{sections[current][-1]} {line}"
         elif current is not None:
@@ -540,6 +551,10 @@ def _classify(
     # A visit note is recognised by its clinical headings more than by any word.
     visit_headings = sum(1 for key in ("complaint", "observations", "diagnosis") if key in sections)
     scores["vet_visit"] += visit_headings
+    if visit_headings and "medications" in sections:
+        # A prescription block commonly follows visit history on handwritten
+        # notes; it should not make the whole document classify as a prescription.
+        scores["vet_visit"] += 1
     # Medicines listed under a visit's own diagnosis are that visit's treatment; only a
     # medicine list standing alone reads as a prescription.
     if "medications" in sections and not visit_headings:
@@ -678,6 +693,7 @@ def _pair_parameter(line: str) -> dict[str, Any] | None:
 _NEGATED_RE = re.compile(r"^(no|not|nil|denies|without|absence of|negative for)\b", re.IGNORECASE)
 # Statements that the pet is well are status, not symptoms.
 _NORMAL_STATUS_RE = re.compile(
+    r"^(?:activity and appetite|appetite and activity)\s*[-:]\s*normal\.?$|"
     r"^(active|alert|bright|responsive|eating (?:well|normally)|normal)\b[\s&,and]*"
     r"(active|alert|bright|responsive)?\.?$",
     re.IGNORECASE,
@@ -742,7 +758,27 @@ def _medication(line: str) -> dict[str, Any] | None:
     dose = _DOSE_RE.search(line)
     frequency = _FREQUENCY_RE.search(line)
     if dose is None and frequency is None:
-        return None
+        # OCR often reads the drug name clearly but mangles the strength or route.
+        # Preserve a name from a labelled Rx block, including any text after an
+        # explicit separator, rather than silently dropping the whole entry.
+        separated = re.split(r"\s+[-–—:]\s+", line, maxsplit=1)
+        name_text = separated[0]
+        raw_dose = separated[1].strip() if len(separated) == 2 else None
+        drug_name = _DRUG_PREFIX_RE.sub("", name_text).strip(" -,:")
+        if (
+            not drug_name
+            or not re.search(r"[A-Za-z]", drug_name)
+            or re.match(r"^(?:\d+(?:\.\d+)?\s|po\b|sq\b|sc\b|iv\b|im\b)", drug_name, re.I)
+            or re.fullmatch(r"(?:oral suspension|injectable|topically?)", drug_name, re.I)
+        ):
+            return None
+        return {
+            "drug_name": drug_name,
+            "dosage": raw_dose,
+            "frequency": None,
+            "frequency_text": None,
+        }
+
     cut = min(m.start() for m in (dose, frequency) if m is not None)
     drug_name = _DRUG_PREFIX_RE.sub("", line[:cut]).strip(" -,:")
     if not drug_name:
@@ -958,7 +994,12 @@ def build_record_card(
         for sentence in _SENTENCE_SPLIT_RE.split(line):
             (directives if _DIRECTIVE_RE.search(sentence) else notes).append(sentence.strip())
 
-    medications = [m for m in (_medication(line) for line in sections.get("medications", [])) if m]
+    medication_lines = sections.get("medications", [])
+    medication_rows = [(line, _medication(line)) for line in medication_lines]
+    medications = [medication for _, medication in medication_rows if medication]
+    unparsed_prescriptions = [
+        line for line, medication in medication_rows if medication is None
+    ]
 
     rows = _treatment_rows(lines)
     if rows:
@@ -971,6 +1012,10 @@ def build_record_card(
     clinical_notes = complaint_leftover + [
         line for line in sections.get("observations", []) if line not in pair_lines
     ] + sections.get("pathology", []) + notes
+    if unparsed_prescriptions:
+        clinical_notes.append(
+            "Prescription text (verify): " + " ".join(unparsed_prescriptions)
+        )
     diagnosis = " ".join(sections.get("diagnosis", [])).strip()
     results_notes = " ".join(sections.get("results_notes", [])).strip()
 

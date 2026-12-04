@@ -47,6 +47,7 @@ from app.services.record_extractor import (
     build_record_from_spreadsheet,
     build_record_from_text,
 )
+from app.services.upload_storage import UPLOADS_PREFIX, delete_upload
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,17 @@ async def _fetch_pdf_bytes(s3_key: str, bucket: str, region: str) -> bytes:
     s3 = boto3.client("s3", region_name=region)
     response = await asyncio.to_thread(s3.get_object, Bucket=bucket, Key=s3_key)
     return response["Body"].read()
+
+
+async def _delete_file(key: str, settings: Any) -> None:
+    """Deletes an uploaded file once this worker has read it. The app keeps the
+    original on the phone, so S3 only ever held it for this read. Never fails the
+    document: a delete error is logged and processing carries on."""
+    try:
+        removed = await asyncio.to_thread(delete_upload, settings.documents_bucket, key, settings.aws_region)
+        logger.info("Deleted %d version(s) of upload %s", removed, key)
+    except Exception:
+        logger.exception("Could not delete upload %s", key)
 
 
 async def _build_card(document: Document, settings: Any) -> dict[str, Any] | None:
@@ -133,7 +145,9 @@ async def _process_document(
     because the client's OCR text hasn't arrived yet."""
     if document.status == DocumentStatus.COMPLETED:
         # Already done - e.g. a redelivered event, or a PDF finished before a
-        # retry fired. Reprocessing would only repeat the work.
+        # retry fired. Reprocessing would only repeat the work; just make sure
+        # the file is gone.
+        await _delete_file(document.s3_key, settings)
         return True
 
     try:
@@ -143,6 +157,11 @@ async def _process_document(
         document.failure_reason = str(exc)[:1024]
         await session.commit()
         raise
+    finally:
+        # The file is read once, here, whatever comes of it. A retry (a photo or
+        # scanned PDF waiting for the phone's OCR text) works from that text, and a
+        # photo's image is never opened at all - so the file goes now.
+        await _delete_file(document.s3_key, settings)
 
     if card is None:
         logger.info("Document %s has no usable content yet; waiting for its text", document.id)
@@ -185,7 +204,11 @@ async def handle_message(
             if document is None:
                 # Presign creates the row before issuing the URL, so an object with
                 # no row wasn't uploaded through the API - nothing to attach it to.
+                # An orphaned upload (its document deleted mid-flight) still goes;
+                # anything outside uploads/, such as reference/venom/, is left alone.
                 logger.warning("No Document row for uploaded object %s; skipping", key)
+                if key.startswith(UPLOADS_PREFIX):
+                    await _delete_file(key, settings)
                 continue
             documents.append(document)
 

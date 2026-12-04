@@ -365,6 +365,49 @@ def test_visit_with_medicines_is_a_visit_and_next_visit_is_a_directive():
     assert card["clinical_directives"] == ["Next visit in 12 months."]
 
 
+def test_handwritten_ocr_text_is_used_when_sections_and_values_are_imperfect():
+    text = """\
+Example Vet Clinic
+Date: 3/14/26
+Parent Name:
+Pet Name:
+Breed: MIXED
+H/O
+Skin irritation observed on back.
+No further symptoms noted.
+Activity and appetite - normal.
+Rx
+Medication A - 0.8 m? s/c.
+2. Tab Medication B
+Adv
+Follow-up
+in two weeks.
+"""
+
+    card = build_record_from_text(text)
+
+    assert card["document_type"] == "vet_visit"
+    assert card["visit_date"] == "2026-03-14"
+    assert card["symptoms"] == ["Skin irritation observed on back"]
+    assert "No further symptoms noted." in card["clinical_notes"]
+    assert "Activity and appetite - normal." in card["clinical_notes"]
+    assert card["medications"] == [
+        {
+            "drug_name": "Medication A",
+            "dosage": "0.8 m? s/c.",
+            "frequency": None,
+            "frequency_text": None,
+        },
+        {
+            "drug_name": "Medication B",
+            "dosage": None,
+            "frequency": None,
+            "frequency_text": None,
+        },
+    ]
+    assert card["clinical_directives"] == ["Follow-up in two weeks."]
+
+
 def test_filled_in_next_visit_line_is_kept_and_a_blank_one_is_not():
     filled = build_record_card("Diagnosis: Otitis externa\nNext Visit on: 21.10.2025\n")
     assert filled["clinical_directives"] == ["Next Visit on: 21.10.2025"]
